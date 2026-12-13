@@ -1,6 +1,7 @@
 # MCP Py Demo · 工业级 ReAct Agent
-
-> 一个基于 **MCP（Model Context Protocol）** 与 **ReAct** 模式的智能 Agent 工程实践项目。
+[![CI](https://github.com/zenglingni/mcp-py-demo/actions/workflows/ci.yml/badge.svg)](https://github.com/zenglingni/mcp-py-demo/actions/workflows/ci.yml)
+> 
+一个基于 **MCP（Model Context Protocol）** 与 **ReAct** 模式的智能 Agent 工程实践项目。
 > 从「能跑的 Demo」重构为「可测试、可观测、可上线的工业级项目」。
 
 ![CI](https://github.com/你的用户名/mcp-py-demo/workflows/CI/badge.svg)
