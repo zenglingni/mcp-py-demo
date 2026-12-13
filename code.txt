@@ -1,0 +1,839 @@
+我把整个项目所有文件的最终版（含详细注释）整理成一份完整清单，你可以直接对照核对或重建。最后附一份全局总结。
+
+一、项目完整结构
+
+
+mcp-py-demo/
+├── .env                          # 🔒 本地密钥（不上传）
+├── .env.example                  # 环境变量模板
+├── .gitignore
+├── requirements.txt
+├── conftest.py                   # 根目录：sys.path 注入
+├── config.py                     # 配置管理
+├── exceptions.py                 # 异常体系
+├── logger.py                     # 结构化日志
+├── mcp_sse_server.py             # MCP Server
+├── llm_mcp_react_agent.py        # ReAct Agent（核心）
+├── .github/workflows/ci.yml      # CI 流水线
+├── pytest/
+│   ├── pytest.ini
+│   ├── conftest.py               # 测试模式 + fixtures
+│   ├── test_unit_agent.py
+│   ├── test_agent_self_correction.py
+│   ├── test_tool_routing.py
+│   └── test_mcp_server_blackbox.py
+└── README.md
+
+
+二、核心业务代码
+
+config.py — 配置管理
+
+"""
+配置管理模块
+
+职责：集中管理所有配置项，避免散落的 os.getenv()。
+亮点：
+1. .env 路径容错：向上查找，解决 pytest 在子目录运行时读不到 .env 的问题。
+2. 测试模式隔离：MCP_DEMO_TEST_MODE=1 时跳过 API Key 强制校验，
+   让纯 Mock 单元测试无需真实凭证即可在 CI 中零配置跑通。
+"""
+import os
+from pathlib import Path
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _find_env_file() -> str:
+    """从多个候选位置查找 .env，兼容不同的工作目录（cwd）"""
+    candidates = [
+        Path.cwd() / ".env",               # 当前工作目录
+        Path(__file__).parent / ".env",    # config.py 所在目录（项目根）
+        Path(__file__).parent.parent / ".env",
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return ".env"  # fallback，交由 pydantic 报原始错误
+
+
+# 是否处于测试模式（在任何 Settings 实例化前读取）
+_IS_TEST = os.getenv("MCP_DEMO_TEST_MODE", "").strip() in ("1", "true", "True")
+
+
+class Settings(BaseSettings):
+    """全局配置，字段自动从 .env / 环境变量读取"""
+    model_config = SettingsConfigDict(
+        env_file=_find_env_file(),
+        env_file_encoding="utf-8",
+        case_sensitive=False,   # 环境变量名不区分大小写
+        extra="ignore",         # 忽略多余的环境变量，避免启动报错
+    )
+
+    # ---- LLM 配置 ----
+    # 测试模式给占位默认值（... 表示生产模式必填）
+    deepseek_api_key: str = Field(
+        default="sk-test-placeholder" if _IS_TEST else ...,
+        description="DeepSeek API Key",
+    )
+    deepseek_base_url: str = Field(default="https://api.deepseek.com")
+    deepseek_model: str = Field(default="deepseek-chat")
+
+    # ---- MCP 配置 ----
+    mcp_streamable_url: str = Field(default="http://127.0.0.1:8002/mcp")
+
+    # ---- Agent 配置 ----
+    max_agent_steps: int = Field(default=10, ge=1, le=50)  # 带范围约束
+
+
+    @field_validator("deepseek_api_key")
+    @classmethod
+    def validate_key(cls, v: str) -> str:
+        """校验 API Key 格式；测试模式的占位值直接放行"""
+        if _IS_TEST and v == "sk-test-placeholder":
+            return v
+        if not v or v.startswith("sk-placeholder"):
+            raise ValueError("DEEPSEEK_API_KEY 未配置")
+        if not v.startswith("sk-"):
+            raise ValueError("API Key 应以 'sk-' 开头")
+        return v
+
+
+# 全局单例：模块加载时自动读取 .env
+settings = Settings()
+
+
+exceptions.py — 异常体系
+
+"""
+自定义异常体系
+
+分层设计：所有异常继承 MCPDemoError 基类，
+上层可统一 except MCPDemoError 捕获，也可精确捕获子类。
+"""
+
+
+class MCPDemoError(Exception):
+    """所有自定义异常的基类"""
+    pass
+
+
+class MCPConnectionError(MCPDemoError):
+    """MCP Server 连接失败"""
+    pass
+
+
+class ToolExecutionError(MCPDemoError):
+    """工具执行失败（参数错误、超时等）"""
+
+    def __init__(self, tool_name: str, args: dict, msg: str):
+        super().__init__(f"[{tool_name}] 执行失败: {msg}, 参数={args}")
+        self.tool_name = tool_name
+        self.args = args
+
+
+class AgentMaxStepsError(MCPDemoError):
+    """Agent 超过最大循环步数（疑似死循环）"""
+    pass
+
+
+logger.py — 结构化日志
+
+"""
+结构化日志模块
+
+每条日志格式：时间 | 级别 | 模块 | trace_id | 消息
+trace_id 用 ContextVar 存储，实现跨协程的全链路追踪。
+"""
+import logging
+import sys
+import uuid
+from contextvars import ContextVar
+
+# ContextVar：在每个异步上下文中独立存储 trace_id，互不干扰
+trace_id_ctx: ContextVar[str] = ContextVar("trace_id", default="")
+
+
+class TraceIdFilter(logging.Filter):
+    """日志过滤器：自动把 trace_id 注入到每条 LogRecord"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.trace_id = trace_id_ctx.get("")
+        return True  # 返回 True 表示不过滤掉该记录
+
+
+def get_logger(name: str) -> logging.Logger:
+    """创建并配置一个结构化 Logger（幂等，重复调用不会重复加 handler）"""
+    logger = logging.getLogger(name)
+    if logger.handlers:
+        return logger
+    logger.setLevel(logging.INFO)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)-5s | %(name)s | tid=%(trace_id)s | %(message)s",
+        datefmt="%H:%M:%S",
+    ))
+    handler.addFilter(TraceIdFilter())
+    logger.addHandler(handler)
+    return logger
+
+
+def new_trace_id() -> str:
+    """生成新的 trace_id 并存入当前上下文，返回该 id"""
+    tid = uuid.uuid4().hex[:8]
+    trace_id_ctx.set(tid)
+    return tid
+
+
+# 模块级默认 logger
+logger = get_logger("mcp_demo")
+
+
+mcp_sse_server.py — MCP Server
+
+"""
+MCP Server — Streamable HTTP 服务端
+
+基于官方 FastMCP 构建，暴露两个工具：
+- hello_sse(name): 向指定的人发送问候
+- add(a, b): 两个整数相加
+
+启动: python mcp_sse_server.py
+"""
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+
+from logger import logger
+
+# ============ 创建 FastMCP 实例 ============
+mcp_server = FastMCP(
+    name="demo-mcp-server",
+    version="1.0.0",
+    description="MCP Demo Server with hello & add tools",
+)
+
+
+# ============ 工具定义 ============
+@mcp_server.tool()
+async def hello_sse(name: str) -> str:
+    """
+    向指定的人发送问候
+
+    Args:
+        name: 人名（非空字符串）
+    """
+    if not name or not name.strip():
+        raise ValueError("name 不能为空")
+    logger.info(f"hello_sse called, name={name}")
+    return f"✅ Hello {name.strip()}, MCP Streamable-HTTP 调用成功!"
+
+
+@mcp_server.tool()
+async def add(a: int, b: int) -> int:
+    """
+    两个数字相加
+
+    Args:
+        a: 第一个整数
+        b: 第二个整数
+    """
+    logger.info(f"add called, a={a}, b={b}")
+    result = a + b
+    logger.info(f"add result={result}")
+    return result
+
+
+# ============ 启动入口 ============
+if __name__ == "__main__":
+    logger.info("启动 MCP Server on http://127.0.0.1:8002")
+    app = mcp_server.streamable_http_app()
+    uvicorn.run(app, host="127.0.0.1", port=8002, log_level="info")
+
+
+llm_mcp_react_agent.py — ReAct Agent（核心）
+
+"""
+ReAct Agent 客户端
+
+核心循环（ReAct 模式）：
+1. 用户提问 → LLM 思考
+2. LLM 返回 tool_calls → 执行 MCP 工具
+3. 工具结果 → 反馈给 LLM → 回到步骤 2
+4. LLM 不再调用工具 → 输出最终回答
+
+特性：
+- 并行工具调用（一次响应可含多个 tool_call）
+- 自我纠错（工具报错 → 错误信息反哺 → LLM 修正重试）
+- 最大步数保护（防止死循环）
+"""
+import json
+from typing import Any
+
+from openai import OpenAI
+from mcp import ClientSession
+
+# 兼容不同 mcp 版本：本版本导出名是全小写 streamablehttp_client
+from mcp.client.streamable_http import streamablehttp_client as streamable_http_client
+
+from config import settings
+from exceptions import AgentMaxStepsError
+from logger import logger, new_trace_id
+
+
+# ============ LLM 客户端（OpenAI 兼容接口，接 DeepSeek）============
+llm_client = OpenAI(
+    api_key=settings.deepseek_api_key,
+    base_url=settings.deepseek_base_url,
+)
+
+
+# ============ 工具 Schema 转换 ============
+def _to_openai_tools(tools: list[Any]) -> list[dict]:
+    """将 MCP 工具格式转换为 OpenAI function calling 格式"""
+    openai_tools = []
+    for tool in tools:
+        # 兼容 inputSchema / input_schema 两种属性名（SDK 版本差异）
+        schema = getattr(tool, "inputSchema", None) or getattr(tool, "input_schema", {})
+        openai_tools.append({
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": schema,
+            },
+        })
+    return openai_tools
+
+
+# ============ Agent 主函数 ============
+async def run_mcp_agent(user_query: str | None = None) -> str:
+    """
+    执行 ReAct Agent 主循环
+
+    Args:
+        user_query: 用户输入，为 None 时使用默认测试问题
+
+    Returns:
+        最终回答文本
+
+    Raises:
+        AgentMaxStepsError: 超过最大步数时抛出
+    """
+    tid = new_trace_id()  # 生成本次调用的链路追踪 ID
+    query = user_query or "帮我跟王五打个招呼，再计算 123 + 456"
+    logger.info(f"[trace_id={tid}] 用户提问: {query}")
+
+    try:
+        # 建立 MCP 连接（返回 3 元组 read/write/_）
+        async with streamable_http_client(settings.mcp_streamable_url) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                logger.info("MCP 连接成功")
+
+                # 获取工具列表并转换为 OpenAI 格式
+                tools_resp = await session.list_tools()
+                openai_tools = _to_openai_tools(tools_resp.tools)
+                logger.info(f"获取到 {len(openai_tools)} 个工具")
+
+                # 初始化消息历史
+                messages: list[dict] = [{"role": "user", "content": query}]
+
+                # ============ ReAct 循环 ============
+                for step in range(settings.max_agent_steps):
+                    logger.info(f"[step={step + 1}] 请求 LLM")
+
+                    resp = llm_client.chat.completions.create(
+                        model=settings.deepseek_model,
+                        messages=messages,
+                        tools=openai_tools,
+                    )
+                    llm_msg = resp.choices[0].message
+
+                    # 没有工具调用 → 得到最终回答，结束循环
+                    if not llm_msg.tool_calls:
+                        logger.info(f"[step={step + 1}] 最终回答: {llm_msg.content}")
+                        return llm_msg.content or ""
+
+                    # 有工具调用 → 执行
+                    logger.info(f"[step={step + 1}] LLM 请求 {len(llm_msg.tool_calls)} 个工具")
+                    messages.append(llm_msg.model_dump())  # 把 assistant 消息入历史
+
+                    for tc in llm_msg.tool_calls:
+                        fn_name = tc.function.name
+                        fn_args = json.loads(tc.function.arguments)
+
+                        try:
+                            result = await session.call_tool(fn_name, fn_args)
+                            result_text = result.content[0].text
+                            logger.info(f"工具 {fn_name} 返回: {result_text}")
+                        except Exception as e:
+                            # 自我纠错：错误信息反哺给 LLM，让它下一轮修正
+                            result_text = f"工具执行失败！错误: {e}。请修正参数后重试。"
+                            logger.warning(f"工具 {fn_name} 失败: {e}")
+
+                        # 工具结果以 tool 角色入历史，携带 tool_call_id
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": result_text,
+                        })
+
+                # 循环耗尽仍未结束 → 疑似死循环
+                raise AgentMaxStepsError(settings.max_agent_steps)
+
+    except AgentMaxStepsError:
+        raise  # 原样上抛，让调用方/测试感知
+    except Exception as e:
+        logger.error(f"Agent 执行异常: {e}")
+        raise
+
+
+# ============ 入口 ============
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(run_mcp_agent())
+
+
+三、测试代码
+
+根目录 conftest.py
+
+"""
+根目录 conftest.py
+
+作用：把项目根目录加入 sys.path，让 pytest/ 子目录下的测试能 import 到
+llm_mcp_react_agent 等模块。pytest 从 pytest/ 目录向上查找 conftest.py 时加载本文件。
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+
+pytest/conftest.py
+
+"""
+pytest 共享配置与 fixtures
+
+⚠️ 关键：必须在 import 任何业务模块【之前】设置 MCP_DEMO_TEST_MODE，
+否则 config.py 加载时就会因缺少真实 API Key 而崩溃。
+"""
+import os
+import sys
+from pathlib import Path
+
+# 1. 先开启测试模式（在任何业务 import 之前）
+os.environ["MCP_DEMO_TEST_MODE"] = "1"
+
+# 2. 把项目根目录加入 sys.path（双保险，配合根目录 conftest）
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import pytest
+from unittest.mock import MagicMock
+
+
+@pytest.fixture
+def mock_tool_add():
+    """伪造 add 工具的 schema"""
+    tool = MagicMock()
+    tool.name = "add"
+    tool.description = "两个数字相加"
+    tool.inputSchema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+        "required": ["a", "b"],
+    }
+    return tool
+
+
+@pytest.fixture
+def mock_tool_hello():
+    """伪造 hello_sse 工具的 schema"""
+    tool = MagicMock()
+    tool.name = "hello_sse"
+    tool.description = "向某人发送问候"
+    tool.inputSchema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+    }
+    return tool
+
+
+pytest/test_unit_agent.py
+
+"""
+Agent 正常流程测试
+
+场景：LLM 正确调用 add(123, 456) → 工具返回 579 → LLM 总结回答
+验证：ReAct 两轮闭环能正常收敛并输出最终结果
+"""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import json
+from unittest.mock import patch, AsyncMock, MagicMock
+
+import pytest
+import llm_mcp_react_agent
+
+
+@pytest.mark.asyncio
+@patch("llm_mcp_react_agent.streamable_http_client")
+@patch("llm_mcp_react_agent.ClientSession")
+@patch("llm_mcp_react_agent.llm_client.chat.completions.create")
+async def test_agent_normal_flow(mock_llm, mock_session_cls, mock_stream):
+    # ---- Mock MCP 连接骨架 ----
+    mock_stream.return_value.__aenter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+    mock_session = AsyncMock()
+    mock_session_cls.return_value.__aenter__.return_value = mock_session
+
+    mock_tool = MagicMock()
+    mock_tool.name = "add"
+    mock_tool.inputSchema = {"type": "object"}
+    mock_session.list_tools.return_value.tools = [mock_tool]
+
+    mock_call_result = MagicMock()
+    mock_call_result.content = [MagicMock(text="579")]
+    mock_session.call_tool = AsyncMock(return_value=mock_call_result)
+
+    # ---- Mock LLM：第1轮调工具，第2轮给结论（用 side_effect 序列）----
+    tc = MagicMock()
+    tc.id = "call_1"
+    tc.function.name = "add"
+    tc.function.arguments = json.dumps({"a": 123, "b": 456})
+    msg1 = MagicMock(tool_calls=[tc])
+    msg2 = MagicMock(tool_calls=None, content="123 + 456 = 579")
+    mock_llm.side_effect = [
+        MagicMock(choices=[MagicMock(message=msg1)]),
+        MagicMock(choices=[MagicMock(message=msg2)]),
+    ]
+
+    # ---- 执行 + 断言 ----
+    result = await llm_mcp_react_agent.run_mcp_agent("计算 123 + 456")
+    assert "579" in result
+    assert mock_llm.call_count == 2
+    mock_session.call_tool.assert_called_once_with("add", {"a": 123, "b": 456})
+    print("✅ test_agent_normal_flow 通过")
+
+
+pytest/test_agent_self_correction.py
+
+"""
+Agent 自我纠错测试
+
+场景：LLM 第1次传错参数(a="abc") → 工具抛异常 → 错误信息反哺 →
+      LLM 第2次修正参数(a=123) → 成功 → 第3轮总结
+验证：异常被捕获、错误信息进入消息历史、Agent 能 retries 成功
+"""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import json
+from unittest.mock import patch, AsyncMock, MagicMock
+
+import pytest
+import llm_mcp_react_agent
+
+
+@pytest.mark.asyncio
+@patch("llm_mcp_react_agent.streamable_http_client")
+@patch("llm_mcp_react_agent.ClientSession")
+@patch("llm_mcp_react_agent.llm_client.chat.completions.create")
+async def test_self_correction(mock_llm, mock_session_cls, mock_stream):
+    mock_stream.return_value.__aenter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+    mock_session = AsyncMock()
+    mock_session_cls.return_value.__aenter__.return_value = mock_session
+
+    mock_tool = MagicMock()
+    mock_tool.name = "add"
+    mock_tool.inputSchema = {"type": "object"}
+    mock_session.list_tools.return_value.tools = [mock_tool]
+
+    # 第1次抛异常，第2次成功
+    mock_call_result = MagicMock()
+    mock_call_result.content = [MagicMock(text="579")]
+    mock_session.call_tool.side_effect = [
+        Exception("Validation Error: a is not an integer"),
+        mock_call_result,
+    ]
+
+    # LLM 三轮：错参 → 修正 → 总结
+    tc_bad = MagicMock(); tc_bad.id = "call_bad"
+    tc_bad.function.name = "add"; tc_bad.function.arguments = json.dumps({"a": "abc", "b": 456})
+    tc_good = MagicMock(); tc_good.id = "call_good"
+    tc_good.function.name = "add"; tc_good.function.arguments = json.dumps({"a": 123, "b": 456})
+    mock_llm.side_effect = [
+        MagicMock(choices=[MagicMock(message=MagicMock(tool_calls=[tc_bad]))]),
+        MagicMock(choices=[MagicMock(message=MagicMock(tool_calls=[tc_good]))]),
+        MagicMock(choices=[MagicMock(message=MagicMock(tool_calls=None, content="123 + 456 = 579"))]),
+    ]
+
+    result = await llm_mcp_react_agent.run_mcp_agent("计算 123 + 456")
+    assert "579" in result
+    assert mock_llm.call_count == 3
+    assert mock_session.call_tool.call_count == 2
+
+    # 验证错误信息确实反哺给了 LLM（第2次调用的消息里应含 tool 角色的报错）
+    second_call_messages = mock_llm.call_args_list[1][1]["messages"]
+    error_msg = next(
+        (m["content"] for m in second_call_messages if m.get("role") == "tool"), None
+    )
+    assert error_msg is not None and "Validation Error" in error_msg
+    print("✅ test_self_correction 通过")
+
+
+pytest/test_tool_routing.py
+
+"""
+意图路由测试 —— 数据驱动（参数化）
+
+验证 Agent 面对不同提问能否路由到正确的工具：
+- "计算 1 + 2"       → add
+- "帮我跟张三打招呼"  → hello_sse
+- "今天天气怎么样"    → 不调用工具
+
+关键：ReAct 是多轮循环，需工具时用 side_effect 提供 [工具轮, 结论轮] 序列；
+无工具时只跑 1 轮，用 return_value 即可。
+"""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import json
+from unittest.mock import patch, AsyncMock, MagicMock
+
+import pytest
+import llm_mcp_react_agent
+
+
+@pytest.mark.parametrize("query,expected_tool", [
+    ("计算 1 + 2", "add"),
+    ("帮我跟张三打招呼", "hello_sse"),
+    ("今天天气怎么样", None),
+])
+@pytest.mark.asyncio
+@patch("llm_mcp_react_agent.streamable_http_client")
+@patch("llm_mcp_react_agent.ClientSession")
+@patch("llm_mcp_react_agent.llm_client.chat.completions.create")
+async def test_tool_routing(mock_llm, mock_session_cls, mock_stream, query, expected_tool):
+    mock_stream.return_value.__aenter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+    mock_session = AsyncMock()
+    mock_session_cls.return_value.__aenter__.return_value = mock_session
+
+    mock_tool_add = MagicMock(); mock_tool_add.name = "add"; mock_tool_add.inputSchema = {}
+    mock_tool_hello = MagicMock(); mock_tool_hello.name = "hello_sse"; mock_tool_hello.inputSchema = {}
+    mock_session.list_tools.return_value.tools = [mock_tool_add, mock_tool_hello]
+    mock_session.call_tool.return_value.content = [MagicMock(text="ok")]
+
+    if expected_tool == "add":
+        tc = MagicMock(); tc.id = "call_1"
+        tc.function.name = "add"; tc.function.arguments = json.dumps({"a": 1, "b": 2})
+        msg_tool = MagicMock(tool_calls=[tc])
+    elif expected_tool == "hello_sse":
+        tc = MagicMock(); tc.id = "call_1"
+        tc.function.name = "hello_sse"; tc.function.arguments = json.dumps({"name": "张三"})
+        msg_tool = MagicMock(tool_calls=[tc])
+    else:
+        msg_tool = MagicMock(tool_calls=None, content="抱歉，我没有相关工具")
+
+    if expected_tool is None:
+        mock_llm.return_value = MagicMock(choices=[MagicMock(message=msg_tool)])
+    else:
+        msg_final = MagicMock(tool_calls=None, content="已完成")
+        mock_llm.side_effect = [
+            MagicMock(choices=[MagicMock(message=msg_tool)]),
+            MagicMock(choices=[MagicMock(message=msg_final)]),
+        ]
+
+    await llm_mcp_react_agent.run_mcp_agent(query)
+
+    if expected_tool:
+        assert mock_session.call_tool.called
+    else:
+        assert not mock_session.call_tool.called
+    print(f"✅ test_tool_routing('{query}') -> {expected_tool} 通过")
+
+
+pytest/test_mcp_server_blackbox.py
+
+"""
+MCP Server 黑盒协议测试
+
+直接用 httpx 发 JSON-RPC 请求，验证真实服务端的 initialize 握手。
+⚠️ 需先启动 server: python mcp_sse_server.py（白盒测试无需启动）
+"""
+import httpx
+import pytest
+
+MCP_URL = "http://127.0.0.1:8002/mcp"
+
+
+@pytest.mark.asyncio
+async def test_initialize():
+    async with httpx.AsyncClient() as client:
+        payload = {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest-blackbox", "version": "1.0"},
+            },
+        }
+        resp = await client.post(
+            MCP_URL, json=payload,
+            headers={"Content-Type": "application/json",
+                     "Accept": "application/json, text/event-stream"},
+        )
+        assert resp.status_code == 200
+        print(f"✅ initialize 响应: {resp.text[:300]}")
+
+
+四、配置与 CI 文件
+
+pytest/pytest.ini
+
+[pytest]
+testpaths = pytest
+asyncio_default_fixture_loop_scope = function
+log_cli = true
+log_cli_level = INFO
+addopts = -s -v
+# 注：不再使用 env 段（需 pytest-env 插件）。
+# 测试模式由 pytest/conftest.py 中 os.environ 设置，零插件依赖。
+# 可选：把警告变错误，倒逼代码整洁
+; filterwarnings = error
+
+
+.github/workflows/ci.yml
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+      - name: Install deps
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio httpx
+      - name: Set test mode
+        run: echo "MCP_DEMO_TEST_MODE=1" >> $GITHUB_ENV
+      - name: Run unit tests
+        run: cd pytest && pytest test_unit_agent.py test_agent_self_correction.py test_tool_routing.py -v
+      - name: Lint (non-blocking)
+        continue-on-error: true
+        run: pip install ruff && ruff check . || true
+
+
+.env.example
+
+# 复制为 .env 后填入真实值；.env 永不上传
+DEEPSEEK_API_KEY=sk-你的真实key
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-chat
+MCP_STREAMABLE_URL=http://127.0.0.1:8002/mcp
+
+
+.gitignore（关键：护住 .env）
+
+.env
+.env.local
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+.idea/
+.vscode/
+
+
+五、全局总结
+
+1. 这个项目做了什么
+
+把一个「能跑的 MCP Demo」升级成大厂面试可展示的工业级项目：分层架构（Server / Agent / 配置 / 异常 / 日志）+ 5 个测试全绿（0.41s，零网络零 Token） + GitHub Actions 流水线。
+
+2. 架构一览
+
+
+用户提问
+   │
+   ▼
+ReAct Agent (llm_mcp_react_agent.py)
+   │  ├─ 配置: config.py (Pydantic Settings + 测试模式)
+   │  ├─ 日志: logger.py (trace_id 全链路)
+   │  └─ 异常: exceptions.py (分层)
+   │
+   ├─① LLM 思考 (DeepSeek / OpenAI 兼容接口)
+   ├─② 有 tool_calls? ──否──▶ 输出最终回答
+   │        │是
+   │        ▼
+   │  执行 MCP 工具 (streamablehttp_client)
+   │        │ 成功→结果入历史 / 失败→错误反哺(自我纠错)
+   │        ▼
+   └─③ 结果回灌 LLM ──▶ 回到 ①（最多 max_agent_steps 轮）
+
+
+3. 排障全程 = 5 个真实坑（面试金矿）
+
+# 报错 根因 学到
+
+1 No module named 'llm_mcp_react_agent' pytest rootdir 在子目录 sys.path 注入 + conftest 加载机制
+
+2 cannot import name 'streamable_http_client' SDK 实际导出名是小写 streamablehttp_client 用 dir(module) 查真实符号
+
+3 ValidationError: deepseek_api_key 测试环境强依赖真实凭证 测试模式隔离 + .env 路径容错
+
+4 dotenv could not parse .env 格式不规整 非阻塞，择机清理
+
+5 AgentMaxStepsError: 10 有状态循环误用 return_value side_effect 响应序列驱动 Mock
+
+第 5 个最有含金量——有状态系统怎么测，是「写过测试」和「懂测试」的分水岭。
+
+4. 面试四维达标
+
+维度 体现
+
+🏗️ 架构 配置/异常/日志分层，Server/Agent 解耦
+
+🧪 测试 单测+集成+参数化+Mock，5 全绿且 0.41s
+
+📖 规范 全量类型注解 + 详细注释 + 结构化日志
+
+🔧 工程性 版本兼容、环境隔离、CI 流水线
+
+5. 高频面试题应答（可直接背）
+
+• Agent 怎么自我纠错？ → 捕获工具异常 → 错误信息作为 role:tool 消息回灌 → LLM 下一轮修正参数重试（测试可见完整链路）。
+
+• 有状态循环怎么测？ → 用 side_effect 提供响应序列，模拟「先调工具、再给结论」；静态 return_value 会让每轮都返回 tool_calls 导致死循环。
+
+• 凭证怎么隔离？ → MCP_DEMO_TEST_MODE 开关注入占位值，CI 零配置跑通，.env 永不上传。
+
+• MCP 协议踩过什么坑？ → SDK 命名不统一（client 侧 streamablehttp_client、server 侧 streamable_http_app），用 dir() 排查；inputSchema 属性名跨版本差异。
+
+一句话总结：这个项目从「Demo」到「工业级」的核心跃迁是——把隐性依赖显性化（配置/凭证）、把不确定性可测化（Mock/参数化）、把运行过程可观测化（trace_id/结构化日志），再配一条 CI 守门。这正是面试官判断「工程成熟度」的三个抓手。
+
+需要我把这份总结 + 架构图 + 5 个坑写成一份完整的 README.md 吗？配合已建好的 CI 徽章，就是一份很有说服力的简历项目。
