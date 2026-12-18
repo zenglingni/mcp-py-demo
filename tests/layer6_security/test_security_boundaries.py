@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+
 from mcp_demo.agent import ScriptedChatModel, run_agent
 from mcp_demo.config import Settings
 from mcp_demo.contracts import McpServerTool

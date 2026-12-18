@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from pydantic import ValidationError
 
-import pytest
 from mcp_demo.config import (
     TEST_API_KEY,
     Settings,

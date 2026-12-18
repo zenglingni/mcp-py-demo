@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from mcp_demo.contracts import AgentRunResult, AgentStepRecord, ToolCallRecord
 from mcp_demo.evaluation import (
     DEFAULT_CASES_PATH,

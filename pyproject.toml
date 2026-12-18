@@ -94,8 +94,9 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-# 显式声明项目包为 first-party，避免不同环境自动探测 src 布局结果不一致
+# 显式声明项目包与第三方包，避免本地残留目录或不同环境的自动探测结果不一致
 known-first-party = ["mcp_demo"]
+known-third-party = ["pytest"]
 
 [tool.ruff.lint.per-file-ignores]
 # 入口脚本需要先注入 sys.path 再导入项目模块

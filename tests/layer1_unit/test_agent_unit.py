@@ -11,8 +11,9 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
-import mcp_demo.agent as agent_module
 import pytest
+
+import mcp_demo.agent as agent_module
 from mcp_demo.agent import (
     MCPToolSession,
     OpenAIChatModel,

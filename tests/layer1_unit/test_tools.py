@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
 from pydantic import BaseModel
 
-import pytest
 from mcp_demo.exceptions import ProtocolError, SecurityViolationError, ToolExecutionError, ToolNotFoundError
 from mcp_demo.tools import (
     TOOL_SPECS,

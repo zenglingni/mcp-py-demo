@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import mcp_demo.server as server_module
 import pytest
+
+import mcp_demo.server as server_module
 from mcp_demo.config import Settings
 from mcp_demo.security import SecurityPolicy, SecurityViolationError
 from mcp_demo.telemetry import get_metrics
