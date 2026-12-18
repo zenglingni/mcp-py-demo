@@ -38,15 +38,17 @@ jobs:
 
       # ---------- 静态检查：协议类型一致性 ----------
       - name: Ruff lint
-        run: ruff check src tests mcp_sse_server.py llm_mcp_react_agent.py
+        run: |
+          python -m ruff --version
+          python -m ruff check src tests mcp_sse_server.py llm_mcp_react_agent.py
 
       - name: Mypy type check
-        run: mypy src/mcp_demo
+        run: python -m mypy src/mcp_demo
 
       # ---------- 六层测试 + 覆盖率门禁 ----------
       - name: Pytest with coverage gate
         run: |
-          pytest tests \
+          python -m pytest tests \
             --cov=src/mcp_demo \
             --cov-report=term-missing \
             --cov-report=xml \
