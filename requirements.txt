@@ -1,10 +1,13 @@
 # 运行时依赖（版本下限保证 API 稳定，上限防止 MCP 2.x 破坏性变更）
 # 固定 1.9.0：协议版本与 FastMCP 工具注册行为可复现，升级需同步更新 contracts.json
 mcp==1.9.0
-openai>=1.60.0
+# openai 3.x 尚未验证，锁定到当前测试通过的 2.x
+openai>=1.60.0,<3.0.0
 python-dotenv>=1.0.0
 uvicorn>=0.30.0
-pydantic>=2.7.0
-pydantic-settings>=2.2.0
+# mcp 1.9.0 仍使用 pydantic._internal._typing_extra.eval_type_backport，
+# 该接口在 pydantic 2.14 被移除，因此必须锁定 <2.13
+pydantic>=2.7.2,<2.13
+pydantic-settings>=2.5.2,<3.0.0
 jsonschema>=4.22.0
 httpx>=0.27.0
