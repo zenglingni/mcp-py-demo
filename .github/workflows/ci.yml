@@ -43,7 +43,8 @@ jobs:
       - name: Ruff lint
         run: |
           python -m ruff --version
-          python -m ruff check src tests mcp_sse_server.py llm_mcp_react_agent.py
+          # github 输出格式会把 lint 错误写成 Actions 注解，便于在 PR 页面直接定位
+          python -m ruff check --output-format=github src tests mcp_sse_server.py llm_mcp_react_agent.py
 
       - name: Mypy type check
         run: python -m mypy src/mcp_demo
