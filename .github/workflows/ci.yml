@@ -34,7 +34,10 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          # 必须与后续 python -m 使用同一解释器，避免 pip 指向其他 Python
+          python -m pip install -e ".[dev]"
+          python -c "import sys; print('python:', sys.executable)"
+          python -m pip show ruff
 
       # ---------- 静态检查：协议类型一致性 ----------
       - name: Ruff lint
