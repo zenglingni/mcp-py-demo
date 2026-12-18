@@ -1,4 +1,3 @@
-cat > .gitignore << 'EOF'
 # 环境变量（含密钥，绝不上传）
 .env
 .env.local
@@ -12,6 +11,16 @@ env/
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+
+# 测试与评测产物
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+build/
+dist/
+.deepeval/
 
 # macOS
 .DS_Store
@@ -19,5 +28,3 @@ env/
 # IDE
 .idea/
 .vscode/
-EOF
-.env

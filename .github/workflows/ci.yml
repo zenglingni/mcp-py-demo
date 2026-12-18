@@ -1,4 +1,4 @@
-name: CI
+name: Quality Gate
 
 on:
   push:
@@ -6,33 +6,70 @@ on:
   pull_request:
     branches: [main, master]
 
+# 六层质量门禁：静态检查 → 单元/协议/语义/可观测/安全测试 → 覆盖率 → 离线评测。
+# 任何一步失败都会阻断合并（分支保护中把 quality-gate 设为 required check）。
 jobs:
-  test:
+  quality-gate:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
+
+    env:
+      # CI 零密钥：测试模式注入占位 Key，绝不调用真实模型
+      MCP_DEMO_TEST_MODE: "1"
+      MCP_DEMO_LOG_FORMAT: "json"
+
     steps:
-      - name: Checkout code
+      - name: Checkout
         uses: actions/checkout@v4
+
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-asyncio httpx
-      - name: Set test mode
-        run: echo "MCP_DEMO_TEST_MODE=1" >> $GITHUB_ENV
-      - name: Run unit tests
+          pip install -e ".[dev]"
+
+      # ---------- 静态检查：协议类型一致性 ----------
+      - name: Ruff lint
+        run: ruff check src tests mcp_sse_server.py llm_mcp_react_agent.py
+
+      - name: Mypy type check
+        run: mypy src/mcp_demo
+
+      # ---------- 六层测试 + 覆盖率门禁 ----------
+      - name: Pytest with coverage gate
         run: |
-          cd pytest
-          pytest test_unit_agent.py test_agent_self_correction.py test_tool_routing.py -v
-      - name: Lint with ruff (non-blocking)
-        continue-on-error: true
+          pytest tests \
+            --cov=src/mcp_demo \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --cov-fail-under=90 \
+            --junitxml=build/junit.xml
+
+      # ---------- 评测门禁：离线回放，确定性、零成本 ----------
+      - name: Offline evaluation gate
         run: |
-          pip install ruff
-          ruff check . || true
+          python -m mcp_demo.evaluation \
+            --cases evals/cases.jsonl \
+            --fixtures evals/fixtures/llm_script.json \
+            --report-dir build/eval-report \
+            --min-pass-rate 1.0 \
+            --min-avg-score 0.9
+
+      - name: Upload quality artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-reports-py${{ matrix.python-version }}
+          path: |
+            coverage.xml
+            build/junit.xml
+            build/eval-report/
+          if-no-files-found: warn

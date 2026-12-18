@@ -1,57 +1,20 @@
+"""MCP Server 启动入口（兼容旧命令）。
+
+用法::
+
+    python mcp_sse_server.py
+
+真正的实现在 ``src/mcp_demo/server.py``，这里只做路径引导，
+保证「从项目根目录直接运行」与「安装为包后运行」行为一致。
 """
-MCP Server — Streamable HTTP 服务端
 
-基于官方 FastMCP 构建，暴露两个工具：
-- hello_sse: 向指定的人发送问候
-- add: 两个数字相加
+import sys
+from pathlib import Path
 
-启动: python mcp_sse_server.py
-"""
-import uvicorn
-from mcp.server.fastmcp import FastMCP
+# 未安装为包时，把 src 加入导入路径；已安装时该操作无副作用
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from logger import logger
+from mcp_demo.server import main  # noqa: E402 - 必须在 sys.path 注入之后导入
 
-# ============ 创建 FastMCP 实例 ============
-mcp_server = FastMCP(
-    name="demo-mcp-server",
-    version="1.0.0",
-    description="MCP Demo Server with hello & add tools",
-)
-
-
-# ============ 工具定义 ============
-@mcp_server.tool()
-async def hello_sse(name: str) -> str:
-    """
-    向指定的人发送问候
-
-    Args:
-        name: 人名（非空字符串）
-    """
-    if not name or not name.strip():
-        raise ValueError("name 不能为空")
-    logger.info(f"hello_sse called, name={name}")
-    return f"✅ Hello {name.strip()}, MCP Streamable-HTTP 调用成功!"
-
-
-@mcp_server.tool()
-async def add(a: int, b: int) -> int:
-    """
-    两个数字相加
-
-    Args:
-        a: 第一个整数
-        b: 第二个整数
-    """
-    logger.info(f"add called, a={a}, b={b}")
-    result = a + b
-    logger.info(f"add result={result}")
-    return result
-
-
-# ============ 启动入口 ============
 if __name__ == "__main__":
-    logger.info("启动 MCP Server on http://127.0.0.1:8002")
-    app = mcp_server.streamable_http_app()
-    uvicorn.run(app, host="127.0.0.1", port=8002, log_level="info")
+    main()

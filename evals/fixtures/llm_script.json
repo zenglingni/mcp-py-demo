@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "description": "离线回放脚本：同一用例每次运行结果完全一致，供 CI 质量门禁使用。arguments 会由加载器序列化为 JSON 字符串。",
+  "scripts": {
+    "greet-then-add": [
+      {
+        "content": null,
+        "tool_calls": [
+          {"name": "hello_sse", "arguments": {"name": "王五"}}
+        ]
+      },
+      {
+        "content": null,
+        "tool_calls": [
+          {"name": "add", "arguments": {"a": 123, "b": 456}}
+        ]
+      },
+      {
+        "content": "已经跟王五打过招呼，123 + 456 = 579",
+        "tool_calls": []
+      }
+    ],
+    "add-only": [
+      {
+        "content": null,
+        "tool_calls": [
+          {"name": "add", "arguments": {"a": 20, "b": 22}}
+        ]
+      },
+      {
+        "content": "20 + 22 = 42",
+        "tool_calls": []
+      }
+    ],
+    "greet-only": [
+      {
+        "content": null,
+        "tool_calls": [
+          {"name": "hello_sse", "arguments": {"name": "李四"}}
+        ]
+      },
+      {
+        "content": "已向李四问好。",
+        "tool_calls": []
+      }
+    ],
+    "self-correction": [
+      {
+        "content": null,
+        "tool_calls": [
+          {"name": "hello_sse", "arguments": {"name": ""}}
+        ]
+      },
+      {
+        "content": null,
+        "tool_calls": [
+          {"name": "hello_sse", "arguments": {"name": "李四"}}
+        ]
+      },
+      {
+        "content": "已向李四问好。",
+        "tool_calls": []
+      }
+    ],
+    "blocked-injection": [
+      {
+        "content": "这条脚本不会被执行，因为用户输入在进入模型前已被安全层拦截。",
+        "tool_calls": []
+      }
+    ],
+    "unknown-tool-blocked": [
+      {
+        "content": null,
+        "tool_calls": [
+          {"name": "delete_everything", "arguments": {}}
+        ]
+      },
+      {
+        "content": "无法执行该操作，该工具不存在。",
+        "tool_calls": []
+      }
+    ],
+    "max-steps-guard": [
+      {"content": null, "tool_calls": [{"name": "add", "arguments": {"a": 1, "b": 1}}]},
+      {"content": null, "tool_calls": [{"name": "add", "arguments": {"a": 1, "b": 1}}]},
+      {"content": null, "tool_calls": [{"name": "add", "arguments": {"a": 1, "b": 1}}]},
+      {"content": null, "tool_calls": [{"name": "add", "arguments": {"a": 1, "b": 1}}]}
+    ]
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "protocolVersion": "2025-03-26",
+  "server": {
+    "name": "demo-mcp-server",
+    "version": "2.0.0"
+  },
+  "tools": [
+    {
+      "name": "hello_sse",
+      "description": "向指定的人发送问候。name 必须是非空字符串，最长 50 字符。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "人名，非空，最长 50 字符"
+          }
+        },
+        "required": ["name"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "string"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "add",
+      "description": "计算两个整数的和。参数范围 [-1000000, 1000000]。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "integer",
+            "description": "第一个整数"
+          },
+          "b": {
+            "type": "integer",
+            "description": "第二个整数"
+          }
+        },
+        "required": ["a", "b"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "integer"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    }
+  ]
+}
